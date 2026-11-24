@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>AP 影相清單</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+<style>
+  body{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:12px;background:#f3f4f6;color:#111}
+  header{position:sticky;top:0;background:#f3f4f6;padding-bottom:8px;z-index:5}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  input,button{font-size:16px;padding:8px;border-radius:8px;border:1px solid #ccc}
+  input[type=number]{width:70px}
+  button{background:#fff}
+  .primary{background:#2563eb;color:#fff;border:none}
+  .danger{color:#b91c1c}
+  .bar{height:10px;background:#ddd;border-radius:5px;overflow:hidden;margin-top:8px}
+  .bar>div{height:100%;background:#16a34a;width:0;transition:width .3s}
+  .card{background:#fff;border-radius:12px;padding:10px;margin:10px 0;border-left:6px solid #dc2626}
+  .card.done{border-left-color:#16a34a}
+  .slots{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:8px 0}
+  .slot{aspect-ratio:1;border-radius:8px;border:3px solid #dc2626;background:#fee2e2 center/cover no-repeat;
+        display:flex;align-items:flex-end;justify-content:center;font-size:12px;font-weight:600;padding:0;overflow:hidden}
+  .slot span{background:rgba(255,255,255,.85);width:100%;padding:2px 0}
+  .slot.ok{border-color:#16a34a}
+  .fields input{width:100%;box-sizing:border-box;margin-top:4px}
+  .qr{font-size:11px;color:#555;word-break:break-all;margin-top:4px}
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <input id="site" placeholder="Site / Order 名稱" style="flex:1;min-width:140px">
+    AP 數量 <input id="count" type="number" min="1" max="99">
+    <button class="primary" id="setBtn">設定</button>
+  </div>
+  <div class="bar"><div id="prog"></div></div>
+  <div class="row" style="margin-top:8px">
+    <b id="progText"></b>
+    <button id="exportBtn" class="primary">📦 匯出 ZIP</button>
+    <button id="saveBtn" class="primary" hidden>📤 儲存 / 分享 ZIP</button>
+    <button id="clearBtn" class="danger">清除全部</button>
+  </div>
+</header>
+<main id="list"></main>
+<input type="file" id="cam" accept="image/*" capture="environment" hidden>
+
+<script>
+const SLOTS = [
+  {key:'ap',       label:'AP 近照'},
+  {key:'dataport', label:'AP+Dataport'},
+  {key:'wide',     label:'Wide shot'},
+  {key:'mount',    label:'Mount'},
+];
+const META_KEY = 'ap_checklist_meta';
+let meta = JSON.parse(localStorage.getItem(META_KEY) || '{"site":"","count":0,"aps":{}}');
+let have = new Set();     // 已有相片的 key，例如 "AP1/ap"
+let urls = {};            // 縮圖 objectURL
+let pendingKey = null;
+let zipFile = null;
+const $ = id => document.getElementById(id);
+
+// ---------- IndexedDB ----------
+let dbP = null;
+function db(){
+  if(!dbP) dbP = new Promise((res,rej)=>{
+    const r = indexedDB.open('ap_checklist', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('photos');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  return dbP;
+}
+async function tx(mode, fn){
+  const d = await db();
+  return new Promise((res,rej)=>{
+    const t = d.transaction('photos', mode);
+    const req = fn(t.objectStore('photos'));
+    t.oncomplete = () => res(req ? req.result : undefined);
+    t.onerror = () => rej(t.error);
+    t.onabort = () => rej(t.error);
+  });
+}
+const putPhoto    = (k,b) => tx('readwrite', s => s.put(b,k));
+const getPhoto    = k     => tx('readonly',  s => s.get(k));
+const allKeys     = ()    => tx('readonly',  s => s.getAllKeys());
+const clearPhotos = ()    => tx('readwrite', s => s.clear());
+
+// ---------- 工具 ----------
+function saveMeta(){ localStorage.setItem(META_KEY, JSON.stringify(meta)); }
+function apInfo(i){ return meta.aps[i] || (meta.aps[i] = {location:'', asset:'', qr:''}); }
+function extOf(b){
+  const t = (b.type || '').toLowerCase();
+  if(t.includes('png'))  return 'png';
+  if(t.includes('heic')) return 'heic';
+  if(t.includes('heif')) return 'heif';
+  if(t.includes('webp')) return 'webp';
+  return 'jpg';
+}
+function invalidateZip(){ zipFile = null; $('saveBtn').hidden = true; }
+
+// ---------- 畫面 ----------
+async function render(){
+  Object.values(urls).forEach(u => URL.revokeObjectURL(u)); urls = {};
+  have = new Set(await allKeys());
+  const list = $('list'); list.innerHTML = '';
+  for(let i=1; i<=meta.count; i++){
+    const info = apInfo(i);
+    const card = document.createElement('div');
+    card.className = 'card'; card.id = 'card'+i;
+    card.innerHTML = `<b>AP${i}</b><div class="slots"></div><div class="fields">
+        <input placeholder="Location（例如 Consultation Room 3）" data-f="location">
+        <input placeholder="ASSET #（影 AP 近照會自動讀 QR）" inputmode="numeric" data-f="asset">
+        <div class="qr"></div></div>`;
+    const slotsEl = card.querySelector('.slots');
+    for(const s of SLOTS){
+      const k = `AP${i}/${s.key}`;
+      const b = document.createElement('button');
+      b.className = 'slot'; b.dataset.key = k;
+      b.innerHTML = `<span>${s.label}</span>`;
+      b.onclick = () => shoot(k);
+      slotsEl.appendChild(b);
+    }
+    card.querySelectorAll('input[data-f]').forEach(inp=>{
+      inp.value = info[inp.dataset.f] || '';
+      inp.oninput = () => { info[inp.dataset.f] = inp.value.trim(); saveMeta(); invalidateZip(); };
+    });
+    if(info.qr) card.querySelector('.qr').textContent = 'QR 內容：' + info.qr;
+    list.appendChild(card);
+  }
+  for(const k of have) await paintSlot(k);
+  updateProgress();
+}
+
+async function paintSlot(k){
+  const el = document.querySelector(`.slot[data-key="${k}"]`);
+  if(!el) return;
+  const blob = await getPhoto(k);
+  if(!blob) return;
+  if(urls[k]) URL.revokeObjectURL(urls[k]);
+  urls[k] = URL.createObjectURL(blob);
+  el.style.backgroundImage = `url(${urls[k]})`;
+  el.classList.add('ok');
+}
+
+function updateProgress(){
+  let done = 0; const total = meta.count * SLOTS.length;
+  for(let i=1; i<=meta.count; i++){
+    let n = 0;
+    for(const s of SLOTS) if(have.has(`AP${i}/${s.key}`)) n++;
+    done += n;
+    $('card'+i)?.classList.toggle('done', n === SLOTS.length);
+  }
+  $('prog').style.width = total ? (done/total*100)+'%' : '0';
+  $('progText').textContent = total ? `${done} / ${total}` : '';
+}
+
+// ---------- 影相 ----------
+function shoot(k){
+  if(have.has(k) && !confirm(`${k} 已經有相，要重影嗎？`)) return;
+  pendingKey = k;
+  $('cam').value = '';
+  $('cam').click();
+}
+
+$('cam').onchange = async e => {
+  const f = e.target.files[0]; const k = pendingKey;
+  if(!f || !k) return;
+  let blob;
+  try{
+    // 複製成獨立 Blob，避免部分瀏覽器暫存檔失效
+    blob = new Blob([await f.arrayBuffer()], {type: f.type || 'image/jpeg'});
+    await putPhoto(k, blob);
+  }catch(err){ alert('儲存失敗（可能手機空間不足）：' + err); return; }
+  have.add(k);
+  await paintSlot(k);
+  updateProgress();
+  invalidateZip();
+  if(k.endsWith('/ap')) tryQR(blob, parseInt(k.slice(2), 10));
+};
+
+// ---------- QR 自動讀 ASSET # ----------
+async function tryQR(blob, i){
+  const card = $('card'+i);
+  const qrEl = card?.querySelector('.qr');
+  if(!window.jsQR){ if(qrEl) qrEl.textContent = '（QR 模組未載入，請手動輸入）'; return; }
+  try{
+    const img = await createImageBitmap(blob);
+    const scale = Math.min(1, 2000 / Math.max(img.width, img.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.width*scale); c.height = Math.round(img.height*scale);
+    const ctx = c.getContext('2d', {willReadFrequently:true});
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    const code = jsQR(ctx.getImageData(0,0,c.width,c.height).data, c.width, c.height);
+    const info = apInfo(i);
+    if(code && code.data){
+      info.qr = code.data;
+      const m = code.data.match(/(?:^|\D)(\d{7})(?!\d)/);
+      if(m && !info.asset) info.asset = m[1];
+      saveMeta();
+      if(card){
+        card.querySelector('[data-f=asset]').value = info.asset;
+        qrEl.textContent = 'QR 內容：' + info.qr;
+      }
+    }else if(qrEl){
+      qrEl.textContent = '未讀到 QR（可以手動輸入，或者返屋企由 AI 讀）';
+    }
+  }catch(err){ console.warn('QR 讀取失敗', err); }
+}
+
+// ---------- 匯出 ----------
+$('exportBtn').onclick = async () => {
+  if(!meta.count) return alert('請先設定 AP 數量');
+  const missing = [];
+  for(let i=1; i<=meta.count; i++)
+    for(const s of SLOTS) if(!have.has(`AP${i}/${s.key}`)) missing.push(`AP${i} ${s.label}`);
+  if(missing.length && !confirm(`仲有 ${missing.length} 張未影：\n${missing.slice(0,10).join('\n')}${missing.length>10?'\n...':''}\n\n照樣匯出？`)) return;
+
+  const btn = $('exportBtn'); btn.disabled = true; btn.textContent = '打包中...';
+  try{
+    const zip = new JSZip();
+    const root = zip.folder('photos');
+    const rows = [['ap','location','asset_label']];
+    for(let i=1; i<=meta.count; i++){
+      for(const s of SLOTS){
+        const k = `AP${i}/${s.key}`;
+        if(!have.has(k)) continue;
+        const b = await getPhoto(k);
+        const ext = extOf(b);
+        const path = s.key === 'mount'
+          ? `AP${i}/_Excluded_Mount/mount.${ext}`
+          : `AP${i}/${s.key}.${ext}`;
+        root.file(path, b);
+      }
+      const info = apInfo(i);
+      rows.push([`AP${i}`, info.location || '', info.asset || '']);
+    }
+    const csv = '\ufeff' + rows.map(r => r.map(v => `"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n');
+    zip.file('aps_from_app.csv', csv);
+    const blob = await zip.generateAsync({type:'blob', compression:'STORE'});  // JPEG 已壓縮，STORE 最快
+    const name = `${(meta.site || 'Site').replace(/[\\/:*?"<>|\s]+/g,'_')}_${new Date().toISOString().slice(0,10)}.zip`;
+    zipFile = new File([blob], name, {type:'application/zip'});
+    $('saveBtn').hidden = false;
+    $('saveBtn').textContent = `📤 儲存 / 分享 ${name}`;
+  }catch(err){
+    alert('打包失敗：' + err);
+  }finally{
+    btn.disabled = false; btn.textContent = '📦 匯出 ZIP';
+  }
+};
+
+// 分開一粒掣：確保 share() 喺用戶點擊時觸發（iOS 要求）
+$('saveBtn').onclick = async () => {
+  if(!zipFile) return;
+  if(navigator.canShare && navigator.canShare({files:[zipFile]})){
+    try{ await navigator.share({files:[zipFile], title:zipFile.name}); return; }
+    catch(e){ if(e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(zipFile); a.download = zipFile.name;
+  document.body.appendChild(a); a.click(); a.remove();
+};
+
+// ---------- 設定 / 清除 ----------
+$('setBtn').onclick = () => {
+  const n = parseInt($('count').value, 10);
+  if(!(n >= 1 && n <= 99)) return alert('請輸入 1–99');
+  meta.count = n; meta.site = $('site').value.trim();
+  saveMeta(); invalidateZip(); render();
+};
+$('site').oninput = () => { meta.site = $('site').value.trim(); saveMeta(); };
+$('clearBtn').onclick = async () => {
+  if(!confirm('確定清除所有相片同資料？（建議先匯出 ZIP）')) return;
+  await clearPhotos();
+  meta = {site:'', count:0, aps:{}}; saveMeta(); invalidateZip(); init();
+};
+
+function init(){
+  $('site').value = meta.site || '';
+  $('count').value = meta.count || '';
+  render();
+}
+if(navigator.storage && navigator.storage.persist) navigator.storage.persist();  // 申請持久儲存，減少被系統清走
+init();
+</script>
+</body>
+</html>
