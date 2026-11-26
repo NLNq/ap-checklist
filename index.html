@@ -22,6 +22,9 @@
   .status{font-size:12px;color:#555;margin-top:6px}
   .card{background:#fff;border-radius:12px;padding:10px;margin:10px 0;border-left:6px solid #dc2626}
   .card.done{border-left-color:#16a34a}
+  .cardHead{display:flex;justify-content:space-between;align-items:center;gap:8px}
+  .cardHead button{font-size:14px;padding:6px 10px}
+  .albumState{font-size:13px;margin-left:6px}
   .slots{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:8px 0}
   .slot{aspect-ratio:1;border-radius:8px;border:3px solid #dc2626;background:#fee2e2 center/cover no-repeat;
         display:flex;align-items:flex-end;justify-content:center;font-size:12px;font-weight:600;padding:0;overflow:hidden}
@@ -70,11 +73,11 @@ const SLOTS = [
 const META_KEY = 'ap_checklist_meta';
 const LIB_KEY  = 'ap_checklist_fromLib';
 let meta = JSON.parse(localStorage.getItem(META_KEY) || '{"site":"","count":0,"aps":{}}');
-let have = new Set();     // 已有相片的 key，例如 "AP1/ap"
-let urls = {};            // 縮圖 objectURL
+let have = new Set();       // 已有相片的 key，例如 "AP1/ap"
+let urls = {};              // 縮圖 objectURL
 let pendingKey = null;
 let zipFile = null;
-let lastShot = null;      // 最近一張相（用嚟存入相簿）
+let pendingAlbum = null;    // {i, files}：準備好、等用戶撳掣存入相簿
 const $ = id => document.getElementById(id);
 
 // ---------- IndexedDB ----------
@@ -106,10 +109,13 @@ const clearPhotos = ()    => tx('readwrite', s => s.clear());
 
 // ---------- 工具 ----------
 function saveMeta(){ localStorage.setItem(META_KEY, JSON.stringify(meta)); }
-function apInfo(i){ return meta.aps[i] || (meta.aps[i] = {location:'', asset:''}); }
+function apInfo(i){ return meta.aps[i] || (meta.aps[i] = {location:'', asset:'', album:false}); }
 function apNum(k){ return parseInt(k.slice(2), 10); }   // "AP12/ap" -> 12
+function apKeys(i){ return SLOTS.map(s => `AP${i}/${s.key}`); }
+function apComplete(i){ return apKeys(i).every(k => have.has(k)); }
 function safeName(s){ return s.replace(/[\\/:*?"<>|\s]+/g, '_'); }
 function slotLabel(key){ return (SLOTS.find(s => s.key === key) || {}).label || key; }
+function libMode(){ return $('fromLib').checked; }
 function today(){   // 用手機本地時間（香港時間）
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
@@ -144,7 +150,11 @@ async function render(){
     const info = apInfo(i);
     const card = document.createElement('div');
     card.className = 'card'; card.id = 'card'+i;
-    card.innerHTML = `<b>AP${i}</b><div class="slots"></div><div class="fields">
+    card.innerHTML = `<div class="cardHead">
+          <div><b>AP${i}</b><span class="albumState"></span></div>
+          <button class="albumCard">📥 存入相簿</button>
+        </div>
+        <div class="slots"></div><div class="fields">
         <input placeholder="Location（例如 Consultation Room 3）" data-f="location">
         <input placeholder="ASSET #（barcode 上面嗰 7 位數字）" inputmode="numeric" data-f="asset">
         </div>`;
@@ -157,6 +167,12 @@ async function render(){
       b.onclick = () => shoot(k);
       slotsEl.appendChild(b);
     }
+    // 卡上面嘅掣：先由 IndexedDB 讀相，準備好再喺底部綠色掣存
+    card.querySelector('.albumCard').onclick = () => {
+      const keys = apKeys(i).filter(k => have.has(k));
+      if(!keys.length) return alert(`AP${i} 仲未有相`);
+      prepareAlbum(i, keys);
+    };
     card.querySelectorAll('input[data-f]').forEach(inp=>{
       inp.value = info[inp.dataset.f] || '';
       inp.oninput = () => { info[inp.dataset.f] = inp.value.trim(); saveMeta(); invalidateZip(); };
@@ -185,7 +201,18 @@ function updateProgress(){
     let n = 0;
     for(const s of SLOTS) if(have.has(`AP${i}/${s.key}`)) n++;
     done += n;
-    $('card'+i)?.classList.toggle('done', n === SLOTS.length);
+    const card = $('card'+i);
+    if(!card) continue;
+    card.classList.toggle('done', n === SLOTS.length);
+    // 相簿狀態（「由相簿揀相」模式唔使顯示，因為原相已經喺相簿）
+    const st = card.querySelector('.albumState');
+    const btn = card.querySelector('.albumCard');
+    if(libMode()){ st.textContent = ''; btn.hidden = true; }
+    else{
+      btn.hidden = n === 0;
+      st.textContent = apInfo(i).album ? '✅ 已存相簿'
+                     : (n === SLOTS.length ? '⚠️ 未存相簿' : '');
+    }
   }
   $('prog').style.width = total ? (done/total*100)+'%' : '0';
   $('progText').textContent = total ? `${done} / ${total}` : '';
@@ -193,13 +220,14 @@ function updateProgress(){
 
 // ---------- 影相 ----------
 function applyLibMode(){
-  if($('fromLib').checked) $('cam').removeAttribute('capture');      // 可以揀相簿
-  else $('cam').setAttribute('capture', 'environment');             // 直接開相機
+  if(libMode()) $('cam').removeAttribute('capture');      // 可以揀相簿
+  else $('cam').setAttribute('capture', 'environment');   // 直接開相機
 }
 $('fromLib').checked = localStorage.getItem(LIB_KEY) === '1';
 $('fromLib').onchange = () => {
-  localStorage.setItem(LIB_KEY, $('fromLib').checked ? '1' : '0');
+  localStorage.setItem(LIB_KEY, libMode() ? '1' : '0');
   applyLibMode();
+  updateProgress();
 };
 applyLibMode();
 
@@ -224,24 +252,45 @@ $('cam').onchange = async e => {
   updateProgress();
   updateStatus();
   invalidateZip();
-  // 直接用相機影嘅相唔會自動入相簿，所以彈個掣出嚟俾用戶撳
-  if(!$('fromLib').checked) showAlbumBar(k, blob);
+
+  if(libMode()) return;          // 相本身已經喺相簿
+  const i = apNum(k);
+  if(apInfo(i).album){
+    // 之前已經存過 4 張，今次係重影 → 只存重影嗰張
+    prepareAlbum(i, [k]);
+  }else if(apComplete(i)){
+    // 影齊 4 張 → 一次過存
+    prepareAlbum(i, apKeys(i));
+  }
 };
 
-// ---------- 存入相簿 ----------
-function showAlbumBar(k, blob){
-  const [ap, slot] = k.split('/');
-  const name = `${safeName(meta.site || 'Site')}_${ap}_${slot}.${extOf(blob)}`;
-  lastShot = new File([blob], name, {type: blob.type || 'image/jpeg'});
-  $('albumBtn').textContent = `📥 存入相簿（${ap} ${slotLabel(slot)}）`;
+// ---------- 存入相簿（一次過幾張） ----------
+async function prepareAlbum(i, keys){
+  const files = [];
+  for(const k of keys){
+    const b = await getPhoto(k);
+    if(!b) continue;
+    const slot = k.split('/')[1];
+    files.push(new File([b], `${safeName(meta.site || 'Site')}_AP${i}_${slot}.${extOf(b)}`,
+                        {type: b.type || 'image/jpeg'}));
+  }
+  if(!files.length) return;
+  pendingAlbum = {i, files};
+  $('albumBtn').textContent = files.length > 1
+    ? `📥 AP${i} ${files.length} 張相存入相簿`
+    : `📥 AP${i} ${slotLabel(keys[0].split('/')[1])} 存入相簿`;
   $('albumBar').hidden = false;
 }
+function hideAlbumBar(){ $('albumBar').hidden = true; pendingAlbum = null; }
+
 $('albumBtn').onclick = async () => {
-  if(!lastShot) return;
-  if(navigator.canShare && navigator.canShare({files:[lastShot]})){
+  if(!pendingAlbum) return;
+  const {i, files} = pendingAlbum;
+  if(navigator.canShare && navigator.canShare({files})){
     try{
-      await navigator.share({files:[lastShot]});   // 喺分享選單揀「儲存影像」
-      $('albumBar').hidden = true; lastShot = null;
+      await navigator.share({files});   // 喺分享選單揀「儲存 X 張影像」
+      apInfo(i).album = true; saveMeta();
+      hideAlbumBar(); updateProgress();
     }catch(e){
       if(e.name !== 'AbortError') alert('分享失敗：' + e);
     }
@@ -249,7 +298,7 @@ $('albumBtn').onclick = async () => {
     alert('呢部機唔支援直接存相，請剔「由相簿揀相」，改用相機 App 影相');
   }
 };
-$('albumClose').onclick = () => { $('albumBar').hidden = true; lastShot = null; };
+$('albumClose').onclick = hideAlbumBar;
 
 // ---------- 匯出 ----------
 $('exportBtn').onclick = async () => {
@@ -270,7 +319,7 @@ $('exportBtn').onclick = async () => {
         const k = `AP${i}/${s.key}`;
         if(!have.has(k)) continue;
         const b = await getPhoto(k);
-        const fname = s.key === 'mount' ? 'Mount' : s.key;   // Mount 相直接叫 Mount，唔再開 folder
+        const fname = s.key === 'mount' ? 'Mount' : s.key;   // Mount 相直接叫 Mount
         root.file(`AP${i}/${fname}.${extOf(b)}`, b);
       }
       const info = apInfo(i);
@@ -278,7 +327,7 @@ $('exportBtn').onclick = async () => {
     }
     const csv = '\ufeff' + rows.map(r => r.map(v => `"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n');
     zip.file('aps_from_app.csv', csv);
-    const blob = await zip.generateAsync({type:'blob', compression:'STORE'});  // JPEG 已壓縮，STORE 最快
+    const blob = await zip.generateAsync({type:'blob', compression:'STORE'});
     const name = `${safeName(meta.site || 'Site')}_${today()}.zip`;
     zipFile = new File([blob], name, {type:'application/zip'});
     $('saveBtn').hidden = false;
@@ -311,13 +360,13 @@ $('setBtn').onclick = async () => {
   for(const k of extra) await delPhoto(k);
   for(const i of Object.keys(meta.aps)) if(+i > n) delete meta.aps[i];
   meta.count = n; meta.site = $('site').value.trim();
-  saveMeta(); invalidateZip(); render();
+  saveMeta(); invalidateZip(); hideAlbumBar(); render();
 };
 $('site').oninput = () => { meta.site = $('site').value.trim(); saveMeta(); invalidateZip(); };
 $('clearBtn').onclick = async () => {
   if(!confirm('確定清除所有相片同資料？（建議先匯出 ZIP）')) return;
   await clearPhotos();
-  $('albumBar').hidden = true; lastShot = null;
+  hideAlbumBar();
   meta = {site:'', count:0, aps:{}}; saveMeta(); invalidateZip(); init();
 };
 
