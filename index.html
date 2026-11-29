@@ -23,7 +23,7 @@
   .card{background:#fff;border-radius:12px;padding:10px;margin:10px 0;border-left:6px solid #dc2626}
   .card.done{border-left-color:#16a34a}
   .cardHead{display:flex;justify-content:space-between;align-items:center;gap:8px}
-  .cardHead button{font-size:14px;padding:6px 10px}
+  .cardHead button{font-size:14px;padding:6px 10px;flex:0 0 auto}
   .albumState{font-size:13px;margin-left:6px}
   .slots{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:8px 0}
   .slot{aspect-ratio:1;border-radius:8px;border:3px solid #dc2626;background:#fee2e2 center/cover no-repeat;
@@ -34,10 +34,27 @@
   #albumBar{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:10;display:flex;gap:8px}
   #albumBar[hidden]{display:none}
   #albumBtn{flex:1;background:#16a34a;color:#fff;border:none;padding:14px;font-weight:600}
+  /* ---- v4 新增 ---- */
+  .tabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px;-webkit-overflow-scrolling:touch}
+  .tab{flex:0 0 auto;max-width:65vw;font-size:14px;padding:6px 12px;border-radius:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tab small{opacity:.75;margin-left:6px}
+  .tab.active{background:#2563eb;color:#fff;border-color:#2563eb}
+  .tab.add{color:#2563eb;border-style:dashed}
+  .tools{background:#fff;border-radius:12px;padding:10px;margin:10px 0}
+  .excelInfo{font-size:13px;color:#444;flex:1;min-width:0;word-break:break-all}
+  .small{font-size:13px;padding:5px 9px}
+  .apTitle{flex:1;min-width:0}
+  .host{font-family:ui-monospace,Menlo,monospace;font-size:13px;color:#1d4ed8;margin-left:6px;word-break:break-all}
+  .host.none{color:#999;font-family:inherit}
+  .xinfo{font-size:12px;color:#666;margin-top:4px;word-break:break-all}
+  #toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:rgba(0,0,0,.8);color:#fff;
+         padding:8px 14px;border-radius:16px;font-size:14px;z-index:20;max-width:90vw;text-align:center}
+  #toast[hidden]{display:none}
 </style>
 </head>
 <body>
 <header>
+  <div class="tabs" id="tabs"></div>
   <div class="row">
     <input id="site" placeholder="Site / Order 名稱" style="flex:1;min-width:140px">
     AP 數量 <input id="count" type="number" min="1" max="99">
@@ -55,13 +72,30 @@
   </div>
   <div class="status" id="status"></div>
 </header>
-<main id="list"></main>
+
+<main>
+  <section class="tools">
+    <div class="row">
+      <button id="excelBtn">📄 匯入 Excel</button>
+      <span id="excelInfo" class="excelInfo"></span>
+      <button id="excelClear" class="small" hidden>移除</button>
+    </div>
+    <div class="row" style="margin-top:8px;justify-content:flex-end">
+      <button id="delProjBtn" class="danger small">🗑 刪除此項目</button>
+    </div>
+  </section>
+  <div id="list"></div>
+</main>
+
 <input type="file" id="cam" accept="image/*" capture="environment" hidden>
+<input type="file" id="excelFile" hidden
+  accept=".xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv">
 
 <div id="albumBar" hidden>
   <button id="albumBtn">📥 存入相簿</button>
   <button id="albumClose">✕</button>
 </div>
+<div id="toast" hidden></div>
 
 <script>
 const SLOTS = [
@@ -70,15 +104,25 @@ const SLOTS = [
   {key:'wide',     label:'Wide shot'},
   {key:'mount',    label:'Mount'},
 ];
-const META_KEY = 'ap_checklist_meta';
+const LEGACY   = 'p1';                       // 舊資料 = 第 1 個項目
 const LIB_KEY  = 'ap_checklist_fromLib';
-let meta = JSON.parse(localStorage.getItem(META_KEY) || '{"site":"","count":0,"aps":{}}');
-let have = new Set();       // 已有相片的 key，例如 "AP1/ap"
+const PROJ_KEY = 'ap_checklist_projects';
+const CUR_KEY  = 'ap_checklist_current';
+const SHEETJS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+const metaKeyOf = pid => pid === LEGACY ? 'ap_checklist_meta' : 'ap_checklist_meta_' + pid;
+const prefixOf  = pid => pid === LEGACY ? '' : pid + '/';
+
+let projects = [];
+let cur = LEGACY;
+let meta = {site:'', count:0, aps:{}};
+let have = new Set();       // 而家項目已有相片的短 key，例如 "AP1/ap"
 let urls = {};              // 縮圖 objectURL
 let pendingKey = null;
 let zipFile = null;
 let pendingAlbum = null;    // {i, files}：準備好、等用戶撳掣存入相簿
 const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const norm = s => String(s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
 // ---------- IndexedDB ----------
 let dbP = null;
@@ -101,14 +145,34 @@ async function tx(mode, fn){
     t.onabort = () => rej(t.error);
   });
 }
-const putPhoto    = (k,b) => tx('readwrite', s => s.put(b,k));
-const getPhoto    = k     => tx('readonly',  s => s.get(k));
-const delPhoto    = k     => tx('readwrite', s => s.delete(k));
-const allKeys     = ()    => tx('readonly',  s => s.getAllKeys());
-const clearPhotos = ()    => tx('readwrite', s => s.clear());
+const fk = k => prefixOf(cur) + k;           // 短 key → IndexedDB 真 key
+const putPhoto = (k,b) => tx('readwrite', s => s.put(b, fk(k)));
+const getPhoto = k     => tx('readonly',  s => s.get(fk(k)));
+const delPhoto = k     => tx('readwrite', s => s.delete(fk(k)));
+const allKeys  = ()    => tx('readonly',  s => s.getAllKeys());   // 所有項目
+const delRaw   = keys  => tx('readwrite', s => { keys.forEach(k => s.delete(k)); });
+
+// 真 key → 短 key（唔屬於呢個項目就 null）
+function shortKey(pid, k){
+  k = String(k);
+  const p = prefixOf(pid);
+  if(p && !k.startsWith(p)) return null;
+  const r = k.slice(p.length);
+  return /^AP\d+\/[a-z]+$/.test(r) ? r : null;
+}
+async function projectKeys(pid){ return (await allKeys()).map(k => shortKey(pid, k)).filter(Boolean); }
+async function projectRawKeys(pid){ return (await allKeys()).filter(k => shortKey(pid, k)); }
 
 // ---------- 工具 ----------
-function saveMeta(){ localStorage.setItem(META_KEY, JSON.stringify(meta)); }
+function loadMeta(pid){
+  try{
+    const m = JSON.parse(localStorage.getItem(metaKeyOf(pid)) || 'null');
+    if(m && typeof m === 'object'){ m.site = m.site || ''; m.count = parseInt(m.count, 10) || 0; m.aps = m.aps || {}; return m; }
+  }catch(e){}
+  return {site:'', count:0, aps:{}};
+}
+function saveMeta(){ localStorage.setItem(metaKeyOf(cur), JSON.stringify(meta)); }
+function saveProjects(){ localStorage.setItem(PROJ_KEY, JSON.stringify(projects)); }
 function apInfo(i){ return meta.aps[i] || (meta.aps[i] = {location:'', asset:'', album:false}); }
 function apNum(k){ return parseInt(k.slice(2), 10); }   // "AP12/ap" -> 12
 function apKeys(i){ return SLOTS.map(s => `AP${i}/${s.key}`); }
@@ -129,10 +193,16 @@ function extOf(b){
   return 'jpg';
 }
 function invalidateZip(){ zipFile = null; $('saveBtn').hidden = true; }
+function toast(msg){
+  const t = $('toast'); t.textContent = msg; t.hidden = false;
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.hidden = true, 2000);
+}
 
 async function updateStatus(){
   const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
-  let txt = (standalone ? '📱 主畫面模式' : '🌐 Safari 分頁模式') + `｜本機已存 ${have.size} 張相`;
+  let total = '?';
+  try{ total = (await allKeys()).length; }catch(e){}
+  let txt = (standalone ? '📱 主畫面模式' : '🌐 Safari 分頁模式') + `｜本項目 ${have.size} 張相 · 本機共 ${total} 張`;
   try{
     if(navigator.storage && navigator.storage.persisted){
       txt += (await navigator.storage.persisted()) ? '｜持久儲存 ✅' : '｜未獲持久儲存 ⚠️';
@@ -141,23 +211,82 @@ async function updateStatus(){
   $('status').textContent = txt;
 }
 
+// ---------- 分頁 ----------
+async function renderTabs(){
+  let keys = [];
+  try{ keys = await allKeys(); }catch(e){}
+  const el = $('tabs'); el.innerHTML = '';
+  projects.forEach((pid, idx) => {
+    const m = pid === cur ? meta : loadMeta(pid);
+    const done = keys.filter(k => { const s = shortKey(pid, k); return s && apNum(s) <= m.count; }).length;
+    const b = document.createElement('button');
+    b.className = 'tab' + (pid === cur ? ' active' : '');
+    b.innerHTML = `${esc(m.site || '項目 ' + (idx + 1))}<small>${done}/${m.count * SLOTS.length}</small>`;
+    b.onclick = () => { if(pid !== cur) switchProject(pid); };
+    el.appendChild(b);
+  });
+  const add = document.createElement('button');
+  add.className = 'tab add'; add.textContent = '＋ 新項目';
+  add.onclick = newProject;
+  el.appendChild(add);
+}
+
+async function switchProject(pid){
+  hideAlbumBar(); invalidateZip();
+  cur = pid; localStorage.setItem(CUR_KEY, pid);
+  meta = loadMeta(pid);
+  await init();
+  window.scrollTo(0, 0);
+}
+
+async function newProject(){
+  const name = prompt('新項目名稱（Site / Order）\n可以留空，匯入 Excel 會自動填', '');
+  if(name === null) return;
+  const id = 'p' + Date.now().toString(36);
+  localStorage.setItem(metaKeyOf(id), JSON.stringify({site:name.trim(), count:0, aps:{}}));
+  projects.push(id); saveProjects();
+  await switchProject(id);
+}
+
 // ---------- 畫面 ----------
+function renderExcelInfo(){
+  const x = meta.excel;
+  $('excelInfo').innerHTML = x
+    ? `📄 ${esc(x.file)}（${Object.keys(x.rows || {}).length} 部）`
+    : '<span style="color:#999">未匯入 Excel</span>';
+  $('excelClear').hidden = !x;
+}
+
 async function render(){
   Object.values(urls).forEach(u => URL.revokeObjectURL(u)); urls = {};
-  have = new Set(await allKeys());
+  have = new Set(await projectKeys(cur));
+  renderExcelInfo();
+  const xrows = (meta.excel && meta.excel.rows) || {};
   const list = $('list'); list.innerHTML = '';
   for(let i=1; i<=meta.count; i++){
     const info = apInfo(i);
+    const x = xrows[i];
+    const hostHtml = !meta.excel ? ''
+      : x ? `<span class="host">${esc(x.hostname)}</span>`
+          : `<span class="host none">（Excel 冇呢部）</span>`;
+    const xinfo = x ? [x.location && '📍 ' + x.location, x.sn && 'SN ' + x.sn, x.ip && 'IP ' + x.ip].filter(Boolean).join(' · ') : '';
+    const locPh = x && x.location ? `Location（Excel：${x.location}）` : 'Location（例如 Consultation Room 3）';
+
     const card = document.createElement('div');
     card.className = 'card'; card.id = 'card'+i;
     card.innerHTML = `<div class="cardHead">
-          <div><b>AP${i}</b><span class="albumState"></span></div>
+          <div class="apTitle"><b>AP${i}</b>${hostHtml}<span class="albumState"></span></div>
           <button class="albumCard">📥 存入相簿</button>
         </div>
+        ${xinfo ? `<div class="xinfo">${esc(xinfo)}</div>` : ''}
         <div class="slots"></div><div class="fields">
-        <input placeholder="Location（例如 Consultation Room 3）" data-f="location">
+        <input placeholder="${esc(locPh)}" data-f="location">
         <input placeholder="ASSET #（barcode 上面嗰 7 位數字）" inputmode="numeric" data-f="asset">
         </div>`;
+    const hostEl = card.querySelector('.host:not(.none)');
+    if(hostEl) hostEl.onclick = () => {
+      if(navigator.clipboard) navigator.clipboard.writeText(x.hostname).then(() => toast('已複製 ' + x.hostname), () => {});
+    };
     const slotsEl = card.querySelector('.slots');
     for(const s of SLOTS){
       const k = `AP${i}/${s.key}`;
@@ -204,7 +333,6 @@ function updateProgress(){
     const card = $('card'+i);
     if(!card) continue;
     card.classList.toggle('done', n === SLOTS.length);
-    // 相簿狀態（「由相簿揀相」模式唔使顯示，因為原相已經喺相簿）
     const st = card.querySelector('.albumState');
     const btn = card.querySelector('.albumCard');
     if(libMode()){ st.textContent = ''; btn.hidden = true; }
@@ -216,12 +344,13 @@ function updateProgress(){
   }
   $('prog').style.width = total ? (done/total*100)+'%' : '0';
   $('progText').textContent = total ? `${done} / ${total}` : '';
+  renderTabs();
 }
 
 // ---------- 影相 ----------
 function applyLibMode(){
-  if(libMode()) $('cam').removeAttribute('capture');      // 可以揀相簿
-  else $('cam').setAttribute('capture', 'environment');   // 直接開相機
+  if(libMode()) $('cam').removeAttribute('capture');
+  else $('cam').setAttribute('capture', 'environment');
 }
 $('fromLib').checked = localStorage.getItem(LIB_KEY) === '1';
 $('fromLib').onchange = () => {
@@ -243,7 +372,6 @@ $('cam').onchange = async e => {
   if(!f || !k) return;
   let blob;
   try{
-    // 複製成獨立 Blob，避免部分瀏覽器暫存檔失效
     blob = new Blob([await f.arrayBuffer()], {type: f.type || 'image/jpeg'});
     await putPhoto(k, blob);
   }catch(err){ alert('儲存失敗（可能手機空間不足）：' + err); return; }
@@ -253,18 +381,16 @@ $('cam').onchange = async e => {
   updateStatus();
   invalidateZip();
 
-  if(libMode()) return;          // 相本身已經喺相簿
+  if(libMode()) return;
   const i = apNum(k);
   if(apInfo(i).album){
-    // 之前已經存過 4 張，今次係重影 → 只存重影嗰張
     prepareAlbum(i, [k]);
   }else if(apComplete(i)){
-    // 影齊 4 張 → 一次過存
     prepareAlbum(i, apKeys(i));
   }
 };
 
-// ---------- 存入相簿（一次過幾張） ----------
+// ---------- 存入相簿 ----------
 async function prepareAlbum(i, keys){
   const files = [];
   for(const k of keys){
@@ -288,7 +414,7 @@ $('albumBtn').onclick = async () => {
   const {i, files} = pendingAlbum;
   if(navigator.canShare && navigator.canShare({files})){
     try{
-      await navigator.share({files});   // 喺分享選單揀「儲存 X 張影像」
+      await navigator.share({files});
       apInfo(i).album = true; saveMeta();
       hideAlbumBar(); updateProgress();
     }catch(e){
@@ -300,7 +426,7 @@ $('albumBtn').onclick = async () => {
 };
 $('albumClose').onclick = hideAlbumBar;
 
-// ---------- 匯出 ----------
+// ---------- 匯出（同舊版一樣） ----------
 $('exportBtn').onclick = async () => {
   if(!meta.count) return alert('請先設定 AP 數量');
   if(!window.JSZip) return alert('ZIP 模組未載入（可能係網絡問題）。請連上網絡，再重新打開 App。相片仍然存喺手機，唔會冇。');
@@ -319,7 +445,7 @@ $('exportBtn').onclick = async () => {
         const k = `AP${i}/${s.key}`;
         if(!have.has(k)) continue;
         const b = await getPhoto(k);
-        const fname = s.key === 'mount' ? 'Mount' : s.key;   // Mount 相直接叫 Mount
+        const fname = s.key === 'mount' ? 'Mount' : s.key;
         root.file(`AP${i}/${fname}.${extOf(b)}`, b);
       }
       const info = apInfo(i);
@@ -339,7 +465,6 @@ $('exportBtn').onclick = async () => {
   }
 };
 
-// 分開一粒掣：確保 share() 喺用戶點擊時觸發（iOS 要求）
 $('saveBtn').onclick = async () => {
   if(!zipFile) return;
   if(navigator.canShare && navigator.canShare({files:[zipFile]})){
@@ -355,25 +480,116 @@ $('saveBtn').onclick = async () => {
 $('setBtn').onclick = async () => {
   const n = parseInt($('count').value, 10);
   if(!(n >= 1 && n <= 99)) return alert('請輸入 1–99');
-  const extra = (await allKeys()).filter(k => apNum(k) > n);
+  const extra = (await projectKeys(cur)).filter(k => apNum(k) > n);
   if(extra.length && !confirm(`AP${n+1} 或之後仲有 ${extra.length} 張相，減少數量會刪除呢啲相。確定？`)) return;
   for(const k of extra) await delPhoto(k);
   for(const i of Object.keys(meta.aps)) if(+i > n) delete meta.aps[i];
   meta.count = n; meta.site = $('site').value.trim();
   saveMeta(); invalidateZip(); hideAlbumBar(); render();
 };
-$('site').oninput = () => { meta.site = $('site').value.trim(); saveMeta(); invalidateZip(); };
+let tabTimer = null;
+$('site').oninput = () => {
+  meta.site = $('site').value.trim(); saveMeta(); invalidateZip();
+  clearTimeout(tabTimer); tabTimer = setTimeout(renderTabs, 400);
+};
 $('clearBtn').onclick = async () => {
-  if(!confirm('確定清除所有相片同資料？（建議先匯出 ZIP）')) return;
-  await clearPhotos();
+  if(!confirm('確定清除「呢個項目」所有相片同資料（包括 Excel）？\n其他項目唔受影響。（建議先匯出 ZIP）')) return;
+  try{ await delRaw(await projectRawKeys(cur)); }catch(e){ alert('刪除失敗：' + e); return; }
   hideAlbumBar();
   meta = {site:'', count:0, aps:{}}; saveMeta(); invalidateZip(); init();
 };
+$('delProjBtn').onclick = async () => {
+  const name = meta.site || '呢個項目';
+  if(!confirm(`刪除「${name}」成個項目？\n相片、Location、ASSET #、Excel 全部刪除，冇得救返。\n（建議先匯出 ZIP）`)) return;
+  try{ await delRaw(await projectRawKeys(cur)); }catch(e){ alert('刪除失敗：' + e); return; }
+  localStorage.removeItem(metaKeyOf(cur));
+  projects = projects.filter(p => p !== cur);
+  if(!projects.length) projects = [LEGACY];
+  saveProjects();
+  switchProject(projects[0]);
+};
 
+// ---------- Excel ----------
+function loadSheetJS(){
+  if(window.XLSX) return Promise.resolve();
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = SHEETJS_URL;
+    s.onload = () => res();
+    s.onerror = () => rej(new Error('載入唔到 Excel 讀取器（可能冇網絡）'));
+    document.head.appendChild(s);
+  });
+}
+
+async function parseExcel(buf){
+  await loadSheetJS();
+  const wb = XLSX.read(buf, {type:'array'});
+  for(const name of wb.SheetNames){
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], {header:1, defval:'', raw:false, blankrows:false});
+    const h = rows.findIndex(r => r.some(c => norm(c) === 'aphostname'));
+    if(h < 0) continue;
+    const head = rows[h].map(norm);
+    const col = k => head.indexOf(k);          // 重複欄名（IPAddress）攞第一個
+    const C = {no:col('apno'), host:col('aphostname'), loc:col('aplocation'), sn:col('sn'),
+               mac:col('mac'), ip:col('ipaddress'), req:col('reqno'), hosp:col('hospital')};
+    const get = (r, c) => c >= 0 ? String(r[c] ?? '').trim() : '';
+    const out = {rows:{}, max:0, n:0, dups:[], reqNo:'', hospital:''};
+    let seq = 0;
+    for(const r of rows.slice(h + 1)){
+      const host = get(r, C.host);
+      if(!host) continue;
+      seq++;
+      let no = parseInt(parseFloat(get(r, C.no)), 10);
+      if(!(no >= 1)) no = seq;
+      if(out.rows[no]) out.dups.push('AP' + no); else out.n++;
+      out.rows[no] = {hostname:host, location:get(r, C.loc), sn:get(r, C.sn), mac:get(r, C.mac), ip:get(r, C.ip)};
+      out.max = Math.max(out.max, no);
+      if(!out.reqNo) out.reqNo = get(r, C.req);
+      if(!out.hospital) out.hospital = get(r, C.hosp);
+    }
+    if(!out.n) throw new Error('有「AP Hostname」欄，但下面冇資料');
+    return out;
+  }
+  throw new Error('搵唔到「AP Hostname」欄');
+}
+
+$('excelBtn').onclick = () => { $('excelFile').value = ''; $('excelFile').click(); };
+
+$('excelFile').onchange = async e => {
+  const f = e.target.files[0];
+  if(!f) return;
+  const btn = $('excelBtn'); btn.disabled = true; btn.textContent = '⏳ 讀緊...';
+  try{
+    const r = await parseExcel(await f.arrayBuffer());
+    if(meta.excel && !confirm(`呢個項目已經有 Excel（${meta.excel.file}），要換成「${f.name}」嗎？`)) return;
+    meta.excel = {file:f.name, rows:r.rows, reqNo:r.reqNo, hospital:r.hospital, importedAt:new Date().toISOString()};
+    const autoSite = [r.hospital, r.reqNo].filter(Boolean).join('_');
+    if(!meta.site && autoSite) meta.site = autoSite;
+    const n = Math.min(99, r.max);
+    if(!meta.count) meta.count = n;
+    else if(n > meta.count && confirm(`Excel 有 ${n} 部 AP，而家設定咗 ${meta.count} 部。\n要改做 ${n} 部嗎？`)) meta.count = n;
+    saveMeta(); invalidateZip();
+    $('site').value = meta.site; $('count').value = meta.count;
+    await render();
+    toast(`✅ 已匯入 ${r.n} 部 AP`);
+    if(r.dups.length) alert('注意：Excel 入面以下 AP No. 重複，用咗最後嗰行：\n' + r.dups.join(', '));
+  }catch(err){
+    alert('匯入 Excel 失敗：' + err.message);
+  }finally{
+    btn.disabled = false; btn.textContent = '📄 匯入 Excel';
+  }
+};
+
+$('excelClear').onclick = () => {
+  if(!confirm('移除呢個項目嘅 Excel 資料？（相片、Location、ASSET # 唔受影響）')) return;
+  delete meta.excel; saveMeta(); render();
+};
+
+// ---------- 啟動 ----------
 async function init(){
   // 如果 AP 數量唔見咗，但 IndexedDB 仲有相，自動恢復數量
   let maxAP = 0;
-  for(const k of await allKeys()){ const n = apNum(k); if(n > maxAP) maxAP = n; }
+  for(const k of await projectKeys(cur)){ const n = apNum(k); if(n > maxAP) maxAP = n; }
   if(maxAP > meta.count){ meta.count = maxAP; saveMeta(); }
   $('site').value = meta.site || '';
   $('count').value = meta.count || '';
@@ -382,7 +598,22 @@ async function init(){
 
 (async () => {
   try{ if(navigator.storage && navigator.storage.persist) await navigator.storage.persist(); }catch(e){}
-  init();
+  try{ projects = JSON.parse(localStorage.getItem(PROJ_KEY) || '[]'); }catch(e){ projects = []; }
+  if(!Array.isArray(projects)) projects = [];
+  // 保險：IndexedDB 有相但清單冇嘅項目，自動加返
+  try{
+    for(const k of await allKeys()){
+      const s = String(k);
+      if(/^AP\d+\//.test(s) && !projects.includes(LEGACY)) projects.unshift(LEGACY);
+      const m = /^(p[0-9a-z]+)\/AP\d+\//.exec(s);
+      if(m && !projects.includes(m[1])) projects.push(m[1]);
+    }
+  }catch(e){}
+  if(!projects.length) projects = [LEGACY];
+  saveProjects();
+  let c = localStorage.getItem(CUR_KEY);
+  if(!projects.includes(c)) c = projects[0];
+  switchProject(c);
 })();
 </script>
 </body>
