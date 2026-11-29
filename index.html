@@ -30,7 +30,6 @@
         display:flex;align-items:flex-end;justify-content:center;font-size:12px;font-weight:600;padding:0;overflow:hidden}
   .slot span{background:rgba(255,255,255,.85);width:100%;padding:2px 0}
   .slot.ok{border-color:#16a34a}
-  .fields input{width:100%;box-sizing:border-box;margin-top:4px}
   #albumBar{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:10;display:flex;gap:8px}
   #albumBar[hidden]{display:none}
   #albumBtn{flex:1;background:#16a34a;color:#fff;border:none;padding:14px;font-weight:600}
@@ -173,7 +172,7 @@ function loadMeta(pid){
 }
 function saveMeta(){ localStorage.setItem(metaKeyOf(cur), JSON.stringify(meta)); }
 function saveProjects(){ localStorage.setItem(PROJ_KEY, JSON.stringify(projects)); }
-function apInfo(i){ return meta.aps[i] || (meta.aps[i] = {location:'', asset:'', album:false}); }
+function apInfo(i){ return meta.aps[i] || (meta.aps[i] = {album:false}); }
 function apNum(k){ return parseInt(k.slice(2), 10); }   // "AP12/ap" -> 12
 function apKeys(i){ return SLOTS.map(s => `AP${i}/${s.key}`); }
 function apComplete(i){ return apKeys(i).every(k => have.has(k)); }
@@ -264,13 +263,11 @@ async function render(){
   const xrows = (meta.excel && meta.excel.rows) || {};
   const list = $('list'); list.innerHTML = '';
   for(let i=1; i<=meta.count; i++){
-    const info = apInfo(i);
     const x = xrows[i];
     const hostHtml = !meta.excel ? ''
       : x ? `<span class="host">${esc(x.hostname)}</span>`
           : `<span class="host none">（Excel 冇呢部）</span>`;
     const xinfo = x ? [x.location && '📍 ' + x.location, x.sn && 'SN ' + x.sn, x.ip && 'IP ' + x.ip].filter(Boolean).join(' · ') : '';
-    const locPh = x && x.location ? `Location（Excel：${x.location}）` : 'Location（例如 Consultation Room 3）';
 
     const card = document.createElement('div');
     card.className = 'card'; card.id = 'card'+i;
@@ -279,10 +276,7 @@ async function render(){
           <button class="albumCard">📥 存入相簿</button>
         </div>
         ${xinfo ? `<div class="xinfo">${esc(xinfo)}</div>` : ''}
-        <div class="slots"></div><div class="fields">
-        <input placeholder="${esc(locPh)}" data-f="location">
-        <input placeholder="ASSET #（barcode 上面嗰 7 位數字）" inputmode="numeric" data-f="asset">
-        </div>`;
+        <div class="slots"></div>`;
     const hostEl = card.querySelector('.host:not(.none)');
     if(hostEl) hostEl.onclick = () => {
       if(navigator.clipboard) navigator.clipboard.writeText(x.hostname).then(() => toast('已複製 ' + x.hostname), () => {});
@@ -302,10 +296,6 @@ async function render(){
       if(!keys.length) return alert(`AP${i} 仲未有相`);
       prepareAlbum(i, keys);
     };
-    card.querySelectorAll('input[data-f]').forEach(inp=>{
-      inp.value = info[inp.dataset.f] || '';
-      inp.oninput = () => { info[inp.dataset.f] = inp.value.trim(); saveMeta(); invalidateZip(); };
-    });
     list.appendChild(card);
   }
   for(const k of have) await paintSlot(k);
@@ -426,7 +416,7 @@ $('albumBtn').onclick = async () => {
 };
 $('albumClose').onclick = hideAlbumBar;
 
-// ---------- 匯出（同舊版一樣） ----------
+// ---------- 匯出 ----------
 $('exportBtn').onclick = async () => {
   if(!meta.count) return alert('請先設定 AP 數量');
   if(!window.JSZip) return alert('ZIP 模組未載入（可能係網絡問題）。請連上網絡，再重新打開 App。相片仍然存喺手機，唔會冇。');
@@ -439,7 +429,6 @@ $('exportBtn').onclick = async () => {
   try{
     const zip = new JSZip();
     const root = zip.folder('photos');
-    const rows = [['ap','location','asset_label']];
     for(let i=1; i<=meta.count; i++){
       for(const s of SLOTS){
         const k = `AP${i}/${s.key}`;
@@ -448,11 +437,7 @@ $('exportBtn').onclick = async () => {
         const fname = s.key === 'mount' ? 'Mount' : s.key;
         root.file(`AP${i}/${fname}.${extOf(b)}`, b);
       }
-      const info = apInfo(i);
-      rows.push([`AP${i}`, info.location || '', info.asset || '']);
     }
-    const csv = '\ufeff' + rows.map(r => r.map(v => `"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n');
-    zip.file('aps_from_app.csv', csv);
     const blob = await zip.generateAsync({type:'blob', compression:'STORE'});
     const name = `${safeName(meta.site || 'Site')}_${today()}.zip`;
     zipFile = new File([blob], name, {type:'application/zip'});
@@ -500,7 +485,7 @@ $('clearBtn').onclick = async () => {
 };
 $('delProjBtn').onclick = async () => {
   const name = meta.site || '呢個項目';
-  if(!confirm(`刪除「${name}」成個項目？\n相片、Location、ASSET #、Excel 全部刪除，冇得救返。\n（建議先匯出 ZIP）`)) return;
+  if(!confirm(`刪除「${name}」成個項目？\n相片、Excel 全部刪除，冇得救返。\n（建議先匯出 ZIP）`)) return;
   try{ await delRaw(await projectRawKeys(cur)); }catch(e){ alert('刪除失敗：' + e); return; }
   localStorage.removeItem(metaKeyOf(cur));
   projects = projects.filter(p => p !== cur);
@@ -581,7 +566,7 @@ $('excelFile').onchange = async e => {
 };
 
 $('excelClear').onclick = () => {
-  if(!confirm('移除呢個項目嘅 Excel 資料？（相片、Location、ASSET # 唔受影響）')) return;
+  if(!confirm('移除呢個項目嘅 Excel 資料？（相片唔受影響）')) return;
   delete meta.excel; saveMeta(); render();
 };
 
