@@ -54,19 +54,14 @@
   #sheet{position:fixed;left:8px;right:8px;bottom:calc(8px + env(safe-area-inset-bottom));background:#fff;border-radius:14px;
          box-shadow:0 4px 24px rgba(0,0,0,.3);padding:12px;z-index:10;max-height:65vh;max-height:65dvh;overflow-y:auto}
   #sheet[hidden]{display:none}
-  #sheetMsg{font-weight:600;margin-bottom:8px;padding-right:36px}
+  #sheetMsg{font-weight:600;margin-bottom:8px;padding-right:36px;white-space:pre-line}
   #sheetClose{position:absolute;top:6px;right:6px;border:none;background:none;font-size:22px;padding:4px 10px}
   #albumBtn{width:100%;background:#16a34a;color:#fff;border:none;padding:12px;font-weight:600;margin-bottom:6px}
   #albumBtn[hidden]{display:none}
   #sheetBtns{display:flex;flex-direction:column;gap:6px}
   #sheetBtns>button{width:100%;text-align:left;padding:12px}
   #sheetBtns>button.primary{font-weight:600}
-  #sheetBtns input{width:100%;box-sizing:border-box}
-  .pick{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:6px}
-  .pick button{display:flex;flex-direction:column;align-items:center;padding:8px 4px;font-size:14px;min-width:0}
-  .pick button small{font-size:11px;color:#555;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .pick button.partial{border-color:#f59e0b;background:#fffbeb}
-  .pick button[hidden]{display:none}
+  #saveAllBtn{background:#16a34a;color:#fff;border:none}
   #toast{position:fixed;left:50%;top:80px;transform:translateX(-50%);background:rgba(0,0,0,.8);color:#fff;
          padding:8px 14px;border-radius:16px;font-size:14px;z-index:20;max-width:90vw;text-align:center}
   #toast[hidden]{display:none}
@@ -103,12 +98,10 @@
       <button id="excelClear" class="small" hidden>移除</button>
     </div>
     <div class="row" style="margin-top:8px">
-      <button id="reportBtn">📊 匯出進度 CSV</button>
-      <button id="importBtn">📂 匯入進度</button>
-      <button id="summaryBtn">📋 文字總結</button>
+      <button id="importBtn">📂 匯入 ZIP</button>
+      <button id="saveAllBtn">💾 一鍵儲存所有相片</button>
     </div>
     <div class="row" style="margin-top:8px">
-      <button id="pickBtn">🔢 揀 AP 影相</button>
       <label><input type="checkbox" id="hideDone"> 只顯示未完成</label>
     </div>
     <div class="row" style="margin-top:8px;justify-content:flex-end">
@@ -122,7 +115,7 @@
 <input type="file" id="excelFile" hidden
   accept=".xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv">
 <input type="file" id="importFile" hidden
-  accept=".csv,.zip,.xlsx,.xls,text/csv,application/zip,application/x-zip-compressed,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+  accept=".zip,.csv,application/zip,application/x-zip-compressed,text/csv">
 
 <div id="sheet" hidden>
   <button id="sheetClose">✕</button>
@@ -133,25 +126,29 @@
 <div id="toast" hidden></div>
 
 <script>
-// 次序 = 平時影相流程；req:true 先計入「安裝完成」；col = 進度檔欄名
+// SLOTS 次序 = 影相流程（下一步提示）；req:true 先計入「安裝完成」；col = 進度檔欄名
 const SLOTS = [
   {key:'mount',    label:'Mount',       col:'Mount',       req:false},
   {key:'ap',       label:'AP 近照',     col:'AP Photo',    req:true},
   {key:'dataport', label:'AP+Dataport', col:'AP+Dataport', req:true},
   {key:'wide',     label:'Wide shot',   col:'Wide shot',   req:true},
 ];
+// 卡上面顯示次序：Mount 放最右
+const VIEW = [...SLOTS.filter(s => s.key !== 'mount'), SLOTS.find(s => s.key === 'mount')];
 const REQ = SLOTS.filter(s => s.req);
 const MIME = {jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', heic:'image/heic', heif:'image/heif', webp:'image/webp'};
 const IS_ANDROID = /Android/i.test(navigator.userAgent);
 const TXT = IS_ANDROID
-  ? {save:'📥 下載到手機', saved:'✅ 已下載', unsaved:'⚠️ 未下載'}
-  : {save:'📥 存入相簿',   saved:'✅ 已存相簿', unsaved:'⚠️ 未存相簿'};
+  ? {save:'📥 下載到手機', saved:'✅ 已下載', unsaved:'⚠️ 未下載', saveAll:'💾 一鍵下載所有相片'}
+  : {save:'📥 存入相簿',   saved:'✅ 已存相簿', unsaved:'⚠️ 未存相簿', saveAll:'💾 一鍵儲存所有相片'};
+const BATCH = IS_ANDROID ? 9999 : 20;   // iPhone 每次分享最多張數
 const LEGACY   = 'p1';
 const LIB_KEY  = 'ap_checklist_fromLib';
 const HIDE_KEY = 'ap_checklist_hideDone';
 const PROJ_KEY = 'ap_checklist_projects';
 const CUR_KEY  = 'ap_checklist_current';
 const PEND_KEY = 'ap_checklist_pending';
+const JSON_NAME = 'project.json';
 const SHEETJS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
 const metaKeyOf = pid => pid === LEGACY ? 'ap_checklist_meta' : 'ap_checklist_meta_' + pid;
 const prefixOf  = pid => pid === LEGACY ? '' : pid + '/';
@@ -164,11 +161,13 @@ let urls = {};
 let pendingKey = null;
 let zipFile = null;
 let pendingAlbum = null;    // {i, files, label}
+let bulk = null;            // 一鍵儲存：{batches:[{aps, files}], n, total}
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const norm = s => String(s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+$('saveAllBtn').textContent = TXT.saveAll;
 // Android：唔限制檔案類型，避免 CSV / ZIP 變灰色揀唔到
 if(IS_ANDROID){ $('importFile').removeAttribute('accept'); $('excelFile').removeAttribute('accept'); }
 
@@ -224,12 +223,12 @@ function apInfo(i){ return meta.aps[i] || (meta.aps[i] = {album:false}); }
 function peek(i){ return meta.aps[i] || {}; }
 function apNum(k){ return parseInt(k.slice(2), 10); }
 function apKeys(i){ return SLOTS.map(s => `AP${i}/${s.key}`); }
+function realKeys(i){ return apKeys(i).filter(k => have.has(k)); }
 function isExt(i, s){ const e = peek(i).ext; return !!(e && e[s.key]) && !have.has(`AP${i}/${s.key}`); }
 function hasSlot(i, s){ return have.has(`AP${i}/${s.key}`) || isExt(i, s); }
 function hasRealPhoto(i){ return SLOTS.some(s => have.has(`AP${i}/${s.key}`)); }
 function apDone(i){ return REQ.every(s => hasSlot(i, s)); }
 function apStarted(i){ return SLOTS.some(s => hasSlot(i, s)); }
-function missingReq(i){ return REQ.filter(s => !hasSlot(i, s)); }
 function safeName(s){ return s.replace(/[\\/:*?"<>|\s]+/g, '_'); }
 function slotLabel(key){ return (SLOTS.find(s => s.key === key) || {}).label || key; }
 function xrow(i){ return meta.excel && meta.excel.rows && meta.excel.rows[i]; }
@@ -251,21 +250,13 @@ function extOf(b){
   return 'jpg';
 }
 function invalidateZip(){ zipFile = null; $('saveBtn').hidden = true; }
-function toast(msg){
+function toast(msg, ms = 2500){
   const t = $('toast'); t.textContent = msg; t.hidden = false;
-  clearTimeout(toast._t); toast._t = setTimeout(() => t.hidden = true, 2500);
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.hidden = true, ms);
 }
 function buzz(p){ try{ if(navigator.vibrate) navigator.vibrate(p); }catch(e){} }
 function doneCount(){ let d = 0; for(let i=1; i<=meta.count; i++) if(apDone(i)) d++; return d; }
-function rangeText(nums){
-  const out = [];
-  for(let k=0; k<nums.length; k++){
-    let a = nums[k], b = a;
-    while(k+1 < nums.length && nums[k+1] === b+1){ b++; k++; }
-    out.push(a === b ? `AP${a}` : `AP${a}–${b}`);
-  }
-  return out.join(', ');
-}
+function allDone(){ return meta.count > 0 && doneCount() === meta.count; }
 
 // ---------- 下載 / 分享 ----------
 function downloadFile(file){
@@ -286,7 +277,11 @@ async function shareOrDownload(file){
 // 回傳 true = 成功
 async function saveAlbumFiles(files){
   if(IS_ANDROID){
-    for(let n=0; n<files.length; n++){ downloadFile(files[n]); if(n < files.length - 1) await sleep(500); }
+    for(let n=0; n<files.length; n++){
+      downloadFile(files[n]);
+      if(files.length > 4) toast(`下載緊 ${n+1} / ${files.length}...`, 5000);
+      if(n < files.length - 1) await sleep(files.length > 4 ? 350 : 500);
+    }
     toast(`已下載 ${files.length} 張相，相簿「Download」睇到`);
     return true;
   }
@@ -337,7 +332,7 @@ async function renderTabs(){
 }
 
 async function switchProject(pid){
-  hideSheet(); invalidateZip();
+  hideSheet(); invalidateZip(); bulk = null;
   cur = pid; localStorage.setItem(CUR_KEY, pid);
   meta = loadMeta(pid);
   await init();
@@ -378,7 +373,7 @@ async function render(){
   for(let i=1; i<=meta.count; i++){
     const x = xrow(i);
     const hostHtml = !meta.excel ? ''
-      : x ? `<span class="host">${esc(x.hostname)}</span>`
+      : x && x.hostname ? `<span class="host">${esc(x.hostname)}</span>`
           : `<span class="host none">（Excel 冇呢部）</span>`;
     const xinfo = x ? [x.location && '📍 ' + x.location, x.sn && 'SN ' + x.sn, x.ip && 'IP ' + x.ip].filter(Boolean).join(' · ') : '';
 
@@ -395,7 +390,7 @@ async function render(){
       if(navigator.clipboard) navigator.clipboard.writeText(x.hostname).then(() => toast('已複製 ' + x.hostname), () => {});
     };
     const slotsEl = card.querySelector('.slots');
-    for(const s of SLOTS){
+    for(const s of VIEW){
       const k = `AP${i}/${s.key}`;
       const b = document.createElement('button');
       b.className = 'slot' + (s.req ? '' : ' opt'); b.dataset.key = k;
@@ -405,7 +400,7 @@ async function render(){
       slotsEl.appendChild(b);
     }
     card.querySelector('.albumCard').onclick = async () => {
-      const keys = apKeys(i).filter(k => have.has(k));
+      const keys = realKeys(i);
       if(!keys.length) return alert(`AP${i} 呢部機冇相`);
       const album = await prepareAlbum(i, keys);
       if(album) openSheet({msg:`AP${i} 相片`, album});
@@ -483,26 +478,18 @@ function shoot(k){
 }
 $('cam').addEventListener('cancel', () => { pendingKey = null; localStorage.removeItem(PEND_KEY); });
 
+// 下一步：同一部機仲未影嘅格（跟 SLOTS 流程次序）
 function buildNext(i, slotKey){
-  const out = [];
   const idx = SLOTS.findIndex(s => s.key === slotKey);
   const missing = SLOTS.filter(s => !hasSlot(i, s));
   const ordered = [...missing.filter(s => SLOTS.indexOf(s) > idx), ...missing.filter(s => SLOTS.indexOf(s) < idx)];
-  let left = 0;
-  for(let j=1; j<=meta.count; j++) if(j !== i && !apDone(j)) left++;
-  if(!apDone(i)){
-    ordered.forEach((s, n) => out.push({
-      label: `📷 ${n === 0 ? '下一步：' : ''}${s.label}${s.req ? '' : '（可選）'}`,
-      primary: n === 0,
-      go: () => shoot(`AP${i}/${s.key}`)
-    }));
-    if(left) out.push({label:'🔢 揀其他 AP', keep:true, go: openPicker});
-  }else{
-    if(left) out.push({label:`🔢 揀下一部 AP（仲有 ${left} 部）`, primary:true, keep:true, go: openPicker});
-    ordered.forEach(s => out.push({label:`📷 補影 ${s.label}`, go: () => shoot(`AP${i}/${s.key}`)}));
-    if(!left) out.push({label:'🎉 全部 AP 已完成！', go: () => {}});
-  }
-  return out;
+  const done = apDone(i);
+  return ordered.map((s, n) => ({
+    label: done ? `📷 補影 ${s.label}${s.req ? '' : '（可選）'}`
+                : `📷 ${n === 0 ? '下一步：' : ''}${s.label}${s.req ? '' : '（可選）'}`,
+    primary: !done && n === 0,
+    go: () => shoot(`AP${i}/${s.key}`)
+  }));
 }
 
 $('cam').onchange = async e => {
@@ -531,11 +518,12 @@ $('cam').onchange = async e => {
   let album = null;
   if(!libMode()){
     if(inf.album) album = await prepareAlbum(i, [k]);
-    else if(apDone(i)) album = await prepareAlbum(i, apKeys(i).filter(x => have.has(x)));
+    else if(apDone(i)) album = await prepareAlbum(i, realKeys(i));
   }
-  const msg = justDone
+  let msg = justDone
     ? `🎉 AP${i} 安裝完成！（已安裝 ${doneCount()} / ${meta.count}）`
     : `✅ AP${i} ${slotLabel(slot)} 已儲存`;
+  if(justDone && allDone()) msg += '\n🎉 全部 AP 已完成！';
   openSheet({msg, next: buildNext(i, slot), album});
   const card = $('card'+i);
   if(card && card.offsetParent) card.scrollIntoView({block:'nearest', behavior:'smooth'});
@@ -551,7 +539,7 @@ async function checkLostShot(){
   alert(`⚠️ 上次影 ${p.k} 嘅時候，瀏覽器可能俾系統關咗，相未儲存。\n請重影一次。\n\n如果成日咁，建議剔「由相簿揀相」：先用相機 App 影，再揀相。`);
 }
 
-// ---------- 下一步面板（支援 Android 返回掣）----------
+// ---------- 底部面板（支援 Android 返回掣）----------
 let sheetHasNext = false;
 function showSheet(){
   $('sheet').hidden = false;
@@ -564,6 +552,7 @@ function hideSheet(){
 }
 window.addEventListener('popstate', () => { $('sheet').hidden = true; pendingAlbum = null; });
 
+// next 項目：{label, primary, keep(撳完唔關面板), go}
 function openSheet({msg, next = [], album = null}){
   $('sheetMsg').textContent = msg;
   const box = $('sheetBtns'); box.innerHTML = '';
@@ -582,39 +571,7 @@ function openSheet({msg, next = [], album = null}){
 }
 $('sheetClose').onclick = hideSheet;
 
-function openPicker(){
-  if(!meta.count) return alert('請先設定 AP 數量');
-  const left = [];
-  for(let j=1; j<=meta.count; j++) if(!apDone(j)) left.push(j);
-  const box = $('sheetBtns'); box.innerHTML = '';
-  sheetHasNext = true;
-  showSheet();
-  if(!left.length){ $('sheetMsg').textContent = '🎉 全部 AP 已安裝完成！'; return; }
-  $('sheetMsg').textContent = `揀 AP（未完成 ${left.length} 部，橙色 = 影咗一部分）`;
-  const inp = document.createElement('input');
-  inp.type = 'search'; inp.placeholder = '搜尋 AP 號 / Hostname / 位置';
-  const grid = document.createElement('div'); grid.className = 'pick';
-  left.forEach(j => {
-    const x = xrow(j);
-    const b = document.createElement('button');
-    if(apStarted(j)) b.className = 'partial';
-    b.innerHTML = `<b>AP${j}</b>${x ? `<small>${esc(x.hostname)}</small>` : ''}`;
-    b.dataset.q = norm(`ap${j} ${x ? x.hostname + ' ' + (x.location || '') : ''}`);
-    b.onclick = () => {
-      const s = SLOTS.find(s => !hasSlot(j, s));
-      shoot(`AP${j}/${s.key}`);
-    };
-    grid.appendChild(b);
-  });
-  inp.oninput = () => {
-    const q = norm(inp.value);
-    grid.querySelectorAll('button').forEach(b => b.hidden = !!q && !b.dataset.q.includes(q));
-  };
-  box.append(inp, grid);
-}
-$('pickBtn').onclick = () => { pendingAlbum = null; $('albumBtn').hidden = true; openPicker(); };
-
-// ---------- 存入相簿 / 下載 ----------
+// ---------- 存入相簿 / 下載（單部）----------
 async function prepareAlbum(i, keys){
   const files = [];
   for(const k of keys){
@@ -639,7 +596,78 @@ $('albumBtn').onclick = async () => {
   updateProgress();
 };
 
-// ---------- 進度檔（CSV）----------
+// ---------- 一鍵儲存所有相片 ----------
+function bulkStats(onlyUnsaved){
+  let aps = 0, files = 0;
+  for(let i=1; i<=meta.count; i++){
+    if(!hasRealPhoto(i) || (onlyUnsaved && peek(i).album)) continue;
+    aps++; files += realKeys(i).length;
+  }
+  return {aps, files};
+}
+
+async function collectBulk(onlyUnsaved){
+  const batches = []; let b = {aps:[], files:[]};
+  for(let i=1; i<=meta.count; i++){
+    if(!hasRealPhoto(i) || (onlyUnsaved && peek(i).album)) continue;
+    const a = await prepareAlbum(i, realKeys(i));
+    if(!a) continue;
+    if(b.files.length && b.files.length + a.files.length > BATCH){ batches.push(b); b = {aps:[], files:[]}; }
+    b.aps.push(i); b.files.push(...a.files);
+  }
+  if(b.files.length) batches.push(b);
+  return batches;
+}
+
+async function startBulk(onlyUnsaved){
+  $('sheetMsg').textContent = '⏳ 準備緊相片...';
+  $('sheetBtns').innerHTML = '';
+  let batches;
+  try{ batches = await collectBulk(onlyUnsaved); }
+  catch(err){ hideSheet(); return alert('讀取相片失敗：' + err); }
+  if(!batches.length){ hideSheet(); return alert('冇相要存'); }
+  bulk = {batches, n:0, total: batches.reduce((t, b) => t + b.files.length, 0)};
+  if(IS_ANDROID) runBulk();
+  else showBulk();
+}
+
+function showBulk(){
+  const {batches, n, total} = bulk;
+  const b = batches[n];
+  const multi = batches.length > 1;
+  const msg = multi
+    ? `💾 共 ${total} 張相，分 ${batches.length} 批\n撳下面個掣，再喺分享選單揀「儲存 ${b.files.length} 張影像」`
+    : `💾 共 ${total} 張相\n撳下面個掣，再喺分享選單揀「儲存 ${b.files.length} 張影像」`;
+  const label = multi
+    ? `📥 存第 ${n+1} / ${batches.length} 批（AP${b.aps[0]}${b.aps.length > 1 ? '–' + b.aps[b.aps.length-1] : ''} · ${b.files.length} 張）`
+    : `📥 存入相簿（${b.files.length} 張）`;
+  openSheet({msg, next:[{label, primary:true, keep:true, go: runBulk}]});
+}
+
+async function runBulk(){
+  if(!bulk) return;
+  const b = bulk.batches[bulk.n];
+  if(!(await saveAlbumFiles(b.files))) return;   // 取消咗：面板保留，可以再撳
+  b.aps.forEach(i => apInfo(i).album = true);
+  saveMeta(); updateProgress();
+  bulk.n++;
+  if(bulk.n < bulk.batches.length){ showBulk(); return; }
+  const total = bulk.total; bulk = null;
+  buzz([60, 60, 60]);
+  openSheet({msg:`✅ 已${IS_ANDROID ? '下載' : '儲存'}全部 ${total} 張相`});
+}
+
+$('saveAllBtn').onclick = () => {
+  if(!have.size) return alert('呢個項目冇相（或者相唔喺呢部機）');
+  const un = bulkStats(true), all = bulkStats(false);
+  const next = [];
+  if(un.files && un.aps < all.aps)
+    next.push({label:`只存未存嘅（${un.aps} 部 · ${un.files} 張）`, primary:true, keep:true, go: () => startBulk(true)});
+  next.push({label:`全部（${all.aps} 部 · ${all.files} 張）`, primary: !next.length, keep:true, go: () => startBulk(false)});
+  openSheet({msg: TXT.saveAll + (un.files ? '' : '\n（全部都已經存過）'), next});
+};
+
+// ---------- 進度資料（ZIP 入面：進度報告.csv + project.json）----------
 function csvCell(v){ v = String(v ?? ''); return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; }
 
 function buildCSV(){
@@ -661,6 +689,41 @@ function buildCSV(){
                 ...SLOTS.map(sl => hasSlot(i, sl) ? '✓' : '')]);
   }
   return '\ufeff' + lines.map(r => r.map(csvCell).join(',')).join('\r\n');
+}
+
+// 完整項目資料（AP 名、Excel 資料、影咗邊格）
+function buildJSON(){
+  const aps = {};
+  for(let i=1; i<=meta.count; i++){
+    const slots = SLOTS.filter(s => hasSlot(i, s)).map(s => s.key);
+    const doneAt = apDone(i) ? (peek(i).doneAt || '') : '';
+    if(slots.length || doneAt) aps[i] = {slots, doneAt};
+  }
+  return JSON.stringify({
+    app:'ap_checklist', version:1, exportedAt:new Date().toISOString(),
+    site:meta.site || '', count:meta.count, excel:meta.excel || null, aps
+  }, null, 1);
+}
+
+function parseProjectJSON(text){
+  const j = JSON.parse(String(text).replace(/^\ufeff/, ''));
+  if(!j || j.app !== 'ap_checklist') return null;
+  const x = j.excel || {};
+  const rows = x.rows || {}, aps = j.aps || {};
+  const out = {site:j.site || '', excelFile:x.file || '', reqNo:x.reqNo || '', hospital:x.hospital || '',
+               count:parseInt(j.count, 10) || 0, aps:{}};
+  for(const s of new Set([...Object.keys(rows), ...Object.keys(aps)])){
+    const n = parseInt(s, 10);
+    if(!(n >= 1 && n <= 99)) continue;
+    const r = rows[s] || {}, a = aps[s] || {};
+    out.aps[n] = {
+      hostname:r.hostname || '', location:r.location || '', sn:r.sn || '', mac:r.mac || '', ip:r.ip || '',
+      doneAt:a.doneAt || '',
+      slots:(a.slots || []).filter(k => SLOTS.some(t => t.key === k)),
+    };
+    out.count = Math.max(out.count, n);
+  }
+  return out;
 }
 
 function parseCSV(text){
@@ -690,8 +753,9 @@ function parseProgress(rows){
   const info = {};
   rows.slice(0, h).forEach(r => { const k = norm(r[0]); if(k) info[k] = String(r[1] ?? '').trim(); });
   const head = rows[h].map(norm);
-  const col = k => head.indexOf(k);
-  const C = {no:col('apno'), host:col('hostname'), loc:col('location'), sn:col('sn'), mac:col('mac'), ip:col('ip'), done:col('donetime')};
+  const col = (...ks) => { for(const k of ks){ const c = head.indexOf(k); if(c >= 0) return c; } return -1; };
+  const C = {no:col('apno'), host:col('hostname', 'aphostname'), loc:col('location', 'aplocation'),
+             sn:col('sn'), mac:col('mac'), ip:col('ip', 'ipaddress'), done:col('donetime')};
   const slotCol = SLOTS.map(s => head.indexOf(norm(s.col)));
   const get = (r, c) => c >= 0 ? String(r[c] ?? '').trim() : '';
   const out = {site: info.site || '', excelFile: info.excel || '', count: parseInt(info.apcount, 10) || 0, aps:{}};
@@ -708,13 +772,7 @@ function parseProgress(rows){
   return out;
 }
 
-$('reportBtn').onclick = async () => {
-  if(!meta.count) return alert('請先設定 AP 數量');
-  const name = `${safeName(meta.site || 'Site')}_進度_${today()}.csv`;
-  await shareOrDownload(new File([buildCSV()], name, {type:'text/csv'}));
-};
-
-// ---------- 匯入進度（CSV / ZIP）----------
+// ---------- 匯入 ZIP ----------
 $('importBtn').onclick = () => { $('importFile').value = ''; $('importFile').click(); };
 
 $('importFile').onchange = async e => {
@@ -722,34 +780,44 @@ $('importFile').onchange = async e => {
   if(!f) return;
   const btn = $('importBtn'); btn.disabled = true; btn.textContent = '⏳ 匯入緊...';
   try{
-    if(!/\.(csv|zip|xlsx|xls)$/i.test(f.name)) throw new Error(`「${f.name}」唔係 .zip 或者 .csv 檔`);
     let data = null; const photos = [];
     if(/\.zip$/i.test(f.name)){
       if(!window.JSZip) throw new Error('ZIP 模組未載入（請連網絡再開 App）');
       const zip = await JSZip.loadAsync(f);
+      const jsons = [], csvs = [];
       for(const ent of Object.values(zip.files)){
         if(ent.dir) continue;
-        if(!data && /\.csv$/i.test(ent.name)) data = parseProgress(parseCSV(await ent.async('string')));
-        const m = /(?:^|\/)AP(\d+)\/([^\/]+)\.(\w+)$/i.exec(ent.name);
+        const name = ent.name, base = name.split('/').pop();
+        // 跳過 Mac / iPhone 壓縮時加入嘅隱藏檔
+        if(/(^|\/)__MACOSX\//.test(name) || base.startsWith('._') || base.startsWith('.')) continue;
+        if(/\.json$/i.test(base)) jsons.push(ent);
+        else if(/\.csv$/i.test(base)) csvs.push(ent);
+        const m = /(?:^|\/)AP(\d+)\/([^\/]+)\.(\w+)$/i.exec(name);
         if(m && SLOTS.some(s => s.key === m[2].toLowerCase()) && +m[1] >= 1 && +m[1] <= 99)
           photos.push({i:+m[1], slot:m[2].toLowerCase(), ext:m[3].toLowerCase(), ent});
       }
-      if(!data && !photos.length) throw new Error('ZIP 入面搵唔到進度檔或者相片');
-      if(!data) data = {site: f.name.replace(/\.zip$/i, '').replace(/_\d{4}-\d{2}-\d{2}.*$/, ''), excelFile:'', count:0, aps:{}};
-    }else{
-      const sheets = /\.csv$/i.test(f.name) ? [parseCSV(await f.text())] : await readWorkbook(await f.arrayBuffer());
-      for(const rows of sheets){ data = parseProgress(rows); if(data) break; }
-      if(!data){
-        if(sheets.some(rows => rows.some(r => r.some(c => norm(c) === 'aphostname'))))
-          throw new Error('呢個係 Excel AP 清單，請用「📄 匯入 Excel」');
-        throw new Error('唔係進度檔（搵唔到 AP No / Wide shot 欄）');
+      jsons.sort((a, b) => (b.name.endsWith(JSON_NAME)) - (a.name.endsWith(JSON_NAME)));
+      for(const ent of jsons){
+        try{ data = parseProjectJSON(await ent.async('string')); }catch(err){ data = null; }
+        if(data) break;
       }
+      if(!data) for(const ent of csvs){
+        try{ data = parseProgress(parseCSV(await ent.async('string'))); }catch(err){ data = null; }
+        if(data) break;
+      }
+      if(!data && !photos.length) throw new Error('ZIP 入面搵唔到進度資料或者相片');
+      if(!data) data = {site: f.name.replace(/\.zip$/i, '').replace(/_\d{4}-\d{2}-\d{2}.*$/, ''), excelFile:'', count:0, aps:{}};
+    }else if(/\.csv$/i.test(f.name)){
+      data = parseProgress(parseCSV(await f.text()));
+      if(!data) throw new Error('唔係進度檔（搵唔到 AP No / Wide shot 欄）');
+    }else{
+      throw new Error(`「${f.name}」唔係 .zip 檔`);
     }
     await applyImport(data, photos, f.name);
   }catch(err){
     alert('匯入失敗：' + err.message);
   }finally{
-    btn.disabled = false; btn.textContent = '📂 匯入進度';
+    btn.disabled = false; btn.textContent = '📂 匯入 ZIP';
   }
 };
 
@@ -761,13 +829,13 @@ async function applyImport(data, photos, fileName){
   }
   if(!target) target = (!meta.count && !have.size && !meta.excel) ? cur : createProject('');
 
-  hideSheet(); invalidateZip();
+  hideSheet(); invalidateZip(); bulk = null;
   cur = target; localStorage.setItem(CUR_KEY, cur);
   meta = loadMeta(cur);
   const local = new Set(await projectKeys(cur));
   if(!meta.site) meta.site = data.site || '';
 
-  let maxNo = data.count || 0, added = 0, kept = 0, marked = 0;
+  let maxNo = data.count || 0, added = 0, kept = 0, marked = 0, hosts = 0;
   for(const p of photos){
     const k = `AP${p.i}/${p.slot}`;
     if(p.i > maxNo) maxNo = p.i;
@@ -781,12 +849,18 @@ async function applyImport(data, photos, fileName){
   if(rows.some(([, a]) => a.hostname)){
     if(!meta.excel) meta.excel = {file: data.excelFile || fileName, rows:{}};
     meta.excel.rows = meta.excel.rows || {};
+    if(!meta.excel.reqNo && data.reqNo) meta.excel.reqNo = data.reqNo;
+    if(!meta.excel.hospital && data.hospital) meta.excel.hospital = data.hospital;
   }
   for(const [no, a] of rows){
     const n = +no;
     if(n > maxNo) maxNo = n;
-    if(a.hostname && !meta.excel.rows[n])
-      meta.excel.rows[n] = {hostname:a.hostname, location:a.location, sn:a.sn, mac:a.mac, ip:a.ip};
+    if(a.hostname){
+      hosts++;
+      const old = meta.excel.rows[n];
+      if(!old || !old.hostname)
+        meta.excel.rows[n] = {hostname:a.hostname, location:a.location, sn:a.sn, mac:a.mac, ip:a.ip};
+    }
     for(const key of a.slots){
       if(local.has(`AP${n}/${key}`)) continue;
       const inf = apInfo(n);
@@ -802,6 +876,8 @@ async function applyImport(data, photos, fileName){
   await init();
   window.scrollTo(0, 0);
   alert(`✅ 已匯入「${meta.site || '項目'}」\nAP 數量：${meta.count}\n已安裝：${doneCount()} 部` +
+        (hosts ? `\nAP 名（Hostname）：${hosts} 部`
+               : meta.excel ? '' : '\n⚠️ 檔案入面冇 AP 名（Hostname），可以再「📄 匯入 Excel」補返') +
         (added ? `\n新增相片：${added} 張` : '') +
         (kept ? `\n本機已有 ${kept} 張，保留本機版本` : '') +
         (marked ? `\n已影記錄（相唔喺呢部機）：${marked} 格` : ''));
@@ -822,6 +898,7 @@ $('exportBtn').onclick = async () => {
   const btn = $('exportBtn'); btn.disabled = true; btn.textContent = '打包中...';
   try{
     const zip = new JSZip();
+    zip.file(JSON_NAME, buildJSON());
     zip.file('進度報告.csv', buildCSV());
     const root = zip.folder('photos');
     for(let i=1; i<=meta.count; i++){
@@ -846,31 +923,6 @@ $('exportBtn').onclick = async () => {
 };
 $('saveBtn').onclick = () => { if(zipFile) shareOrDownload(zipFile); };
 
-// ---------- 文字總結 ----------
-function summaryText(){
-  const partial = [], notStarted = [];
-  for(let i=1; i<=meta.count; i++){
-    if(apDone(i)) continue;
-    if(apStarted(i)) partial.push(`AP${i}（欠 ${missingReq(i).map(x => x.label).join('、')}）`);
-    else notStarted.push(i);
-  }
-  const L = [`📋 ${meta.site || 'Site'}｜${today()}`, `已安裝：${doneCount()} / ${meta.count} 部`];
-  if(partial.length) L.push('進行中：' + partial.join('；'));
-  if(notStarted.length) L.push('未開始：' + rangeText(notStarted));
-  return L.join('\n');
-}
-
-$('summaryBtn').onclick = async () => {
-  if(!meta.count) return alert('請先設定 AP 數量');
-  const text = summaryText();
-  if(navigator.share){
-    try{ await navigator.share({text}); return; }
-    catch(e){ if(e.name === 'AbortError') return; }
-  }
-  try{ await navigator.clipboard.writeText(text); toast('已複製文字總結'); }
-  catch(e){ prompt('複製以下文字：', text); }
-};
-
 // ---------- 設定 / 清除 ----------
 $('setBtn').onclick = async () => {
   const n = parseInt($('count').value, 10);
@@ -880,7 +932,7 @@ $('setBtn').onclick = async () => {
   for(const k of extra) await delPhoto(k);
   for(const i of Object.keys(meta.aps)) if(+i > n) delete meta.aps[i];
   meta.count = n; meta.site = $('site').value.trim();
-  saveMeta(); invalidateZip(); hideSheet(); render();
+  saveMeta(); invalidateZip(); hideSheet(); bulk = null; render();
 };
 let tabTimer = null;
 $('site').oninput = () => {
@@ -890,7 +942,7 @@ $('site').oninput = () => {
 $('clearBtn').onclick = async () => {
   if(!confirm('確定清除「呢個項目」所有相片同資料（包括 Excel）？\n其他項目唔受影響。（建議先匯出 ZIP）')) return;
   try{ await delRaw(await projectRawKeys(cur)); }catch(e){ alert('刪除失敗：' + e); return; }
-  hideSheet();
+  hideSheet(); bulk = null;
   meta = {site:'', count:0, aps:{}}; saveMeta(); invalidateZip(); init();
 };
 $('delProjBtn').onclick = async () => {
